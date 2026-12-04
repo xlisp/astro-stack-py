@@ -600,7 +600,7 @@ def stack_frames(
             else:
                 warped = cv2.warpAffine(
                     rgb, M, (w, h),
-                    flags=cv2.INTER_LANCZOS4,
+                    flags=cv2.INTER_CUBIC,
                     borderMode=cv2.BORDER_CONSTANT,
                     borderValue=(0.0, 0.0, 0.0),
                 )
@@ -638,7 +638,7 @@ def stack_frames(
 
         # Step 3: Strip-based iterative Kappa-Sigma clipped quality-weighted mean
         stacked = np.zeros((h, w, 3), dtype=np.float32)
-        strip_h = 96
+        strip_h = 192
         w_view = weights[:, None, None, None]  # (N, 1, 1, 1)
 
         for y0 in range(0, h, strip_h):
