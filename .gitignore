@@ -1,3 +1,5 @@
 *.fit
 *.jpg
 .DS_Store
+*.png
+*.pyc
