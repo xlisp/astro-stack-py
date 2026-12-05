@@ -34,9 +34,13 @@
 3. **背景归一化 + 低内存 Kappa-Sigma 叠加**
    - 逐帧对天光背景和信号尺度做线性归一化，通过磁盘 `memmap` + 192 行分条带向量化迭代 Kappa-Sigma 裁剪（`kappa = 2.5`）完成加权叠加，自动裁切公共重叠区，输出 32 位浮点线性 FITS（`*_stacked_linear.fit`）。
 
-### 第二阶段：BXT v5 去卷积 + 增强后期 + 签名（`astro_enhance.py`）
-1. **去卷积前线性预处理**
-   - 16×16 网格 2 阶多项式 **ABE 背景渐变消除** + **背景中性化与星点白平衡校准**。
+### 第二阶段：Siril 星表光度校色（PCC）+ BXT v5 去卷积 + 增强后期 + 签名（`astro_enhance.py`）
+1. **去卷积前线性预处理 & Siril 星表光度色彩校准（PCC）**
+   - 16×16 网格 2 阶多项式 **ABE 背景渐变消除**。
+   - 自动写入/补全 `RA`、`DEC`、`FOCALLEN`、`XPIXSZ`、`YPIXSZ` 天文头，调用本机 `/Applications/Siril.app/Contents/MacOS/siril-cli` 执行：
+     - `platesolve`（优先使用 Siril 本地 Gaia 星表离线解析，未安装时自动回退在线 Gaia / NOMAD / APASS）
+     - `pcc`（**Photometric Color Calibration**，以星表中真实恒星光谱色温为准做科学白平衡与背景中性化）
+   - 校准结果缓存为 `*_stacked_pcc.fit`；若当前环境无本地星表且离线，会自动提示安装方式并回退内置星点校色，确保流水线不中断。
 2. **BlurXTerminator v5 AI 去卷积**
    - 直接调用 `/Users/xlisp/PyPro/bxt-hack/v5/BlurXTerminator.5.mlpackage`（Core ML，CPU 模式 + 可逆 STF 预拉伸）。
    - 采用柔和自然的光学去卷积参数（默认 `sharpenStars=0.25`, `sharpenNonstellar=0.35`, `autoPSF=1`），并引入 **信噪比 + 核心保护混合（`blend_bxt_snr_safe`, 默认 `0.65`）**：
@@ -92,11 +96,17 @@ python3 run_pipeline.py --target "M 42" --saturation 1.38 --vibrance 0.22 --asin
 python3 run_pipeline.py --target "M 42" --title "M 42 · Orion Nebula" --signature "葫芦天文 2026-11-28"
 python3 run_pipeline.py --target "M 42" --no-signature
 
-# 5. 强制重跑 BXT v5（修改去卷积参数时需加 --force-bxt）
+# 5. 使用 Siril 星表光度校色（platesolve + PCC）重跑全部目标（建议在已装好本地 Gaia 星表或联网终端运行）
+python3 run_pipeline.py --force-pcc
+
+# 指定星表（localgaia / nomad / apass / gaia / auto）
+python3 run_pipeline.py --target "M 42" --force-pcc --pcc-catalog localgaia
+
+# 6. 强制重跑 BXT v5（修改去卷积参数时需加 --force-bxt）
 python3 run_pipeline.py --target "M 74" --force-bxt --bxt-stars 0.20 --bxt-nonstellar 0.30 --bxt-blend 0.60
 
-# 6. 收紧大风拉线阈值并强制重新叠加 + 全流程
-python3 run_pipeline.py --target "Alnitak" --force-stack --force-bxt --max-elong 1.22
+# 7. 收紧大风拉线阈值并强制重新叠加 + 全流程
+python3 run_pipeline.py --target "Alnitak" --force-stack --force-pcc --max-elong 1.22
 ```
 
 ### 核心参数速查
@@ -106,6 +116,8 @@ python3 run_pipeline.py --target "Alnitak" --force-stack --force-bxt --max-elong
 | `--max-elong` | `1.35` | 筛片最大星点椭圆度（越小对拉线越严格） |
 | `--fwhm-factor` | `1.38` | 筛片最大 FWHM 相对最锐利帧倍数 |
 | `--kappa` | `2.5` | Kappa-Sigma 叠加裁剪阈值 |
+| `--pcc-catalog` | `auto` | Siril `platesolve`/`pcc` 星表（`auto` 优先本地 Gaia，可选 `localgaia`/`nomad`/`apass`/`gaia`） |
+| `--force-pcc` / `--skip-pcc` | `False` | 强制重跑 Siril PCC（及后续 BXT）/ 跳过 Siril PCC |
 | `--bxt-stars` | `0.25` | BXT v5 恒星锐化强度（`p0`，`0~1`） |
 | `--bxt-nonstellar` | `0.35` | BXT v5 星云/星系非恒星锐化（`p4`，`0~1`） |
 | `--bxt-blend` | `0.65` | 信噪比安全混合比例（`0~1`，暗背景自动保护） |

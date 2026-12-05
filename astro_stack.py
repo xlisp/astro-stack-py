@@ -1078,12 +1078,23 @@ def process_target(target_dir: str, output_root: str, args: argparse.Namespace) 
         denoise_strength=args.denoise,
     )
 
-    meta = {
+    # Preserve astrometry keywords from reference frame so Siril platesolve & PCC work directly
+    _, ref_hdr = read_fits(ref_frame.path)
+    meta: Dict[str, object] = {
         "OBJECT": target_name,
         "NSTACKED": n_stacked,
         "NTOTAL": len(frames),
         "EXPTIME": round(total_exp, 1),
     }
+    for k in ("RA", "DEC", "FOCALLEN", "XPIXSZ", "YPIXSZ"):
+        if k in ref_hdr:
+            try:
+                meta[k] = float(ref_hdr[k])
+            except ValueError:
+                meta[k] = ref_hdr[k]
+    for k in ("INSTRUME", "DATE-OBS", "TELESCOP"):
+        if k in ref_hdr:
+            meta[k] = ref_hdr[k]
     save_outputs(out_dir, target_name, linear_rgb, processed, meta=meta)
 
     dt = time.time() - t0

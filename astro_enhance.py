@@ -20,12 +20,15 @@ Usage:
 """
 
 import argparse
+import glob
 import math
 import os
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -47,6 +50,110 @@ from astro_stack import (
 )
 
 DEFAULT_BXT_DIR = "/Users/xlisp/PyPro/bxt-hack/v5"
+DEFAULT_SIRIL_CLI = "/Applications/Siril.app/Contents/MacOS/siril-cli"
+
+
+# =============================================================================
+# 0. Siril CLI Plate Solve + Photometric Color Calibration (PCC)
+# =============================================================================
+
+def _extract_astrometry_headers(
+    linear_hdr: Dict[str, str],
+    target_name: str,
+    input_dir: str,
+) -> Dict[str, object]:
+    """Get RA, DEC, FOCALLEN, XPIXSZ, YPIXSZ from linear FITS or raw target FITS."""
+    meta: Dict[str, object] = {"OBJECT": target_name}
+    keys = ("RA", "DEC", "FOCALLEN", "XPIXSZ", "YPIXSZ")
+    src_hdr = linear_hdr
+    if not all(k in linear_hdr for k in ("RA", "DEC", "FOCALLEN", "XPIXSZ")):
+        target_dir = os.path.join(input_dir, target_name)
+        raw_fits = sorted(
+            glob.glob(os.path.join(target_dir, "*.fit"))
+            + glob.glob(os.path.join(target_dir, "*.fits"))
+        )
+        if raw_fits:
+            _, src_hdr = read_fits(raw_fits[0])
+    for k in keys:
+        if k in src_hdr:
+            try:
+                meta[k] = float(src_hdr[k])
+            except ValueError:
+                meta[k] = src_hdr[k]
+    return meta
+
+
+def run_siril_pcc(
+    linear_rgb: np.ndarray,
+    linear_hdr: Dict[str, str],
+    target_name: str,
+    input_dir: str = ".",
+    siril_cli: str = DEFAULT_SIRIL_CLI,
+    catalog: str = "auto",
+) -> Tuple[Optional[np.ndarray], str]:
+    """
+    Run Siril CLI `platesolve` + `pcc` (Photometric Color Calibration) using
+    local Gaia / NOMAD / APASS star catalogs.
+    Returns (calibrated_linear_rgb, status_message). Returns (None, reason) on failure.
+    """
+    if not os.path.exists(siril_cli):
+        return None, f"siril-cli not found at {siril_cli}"
+
+    astro_meta = _extract_astrometry_headers(linear_hdr, target_name, input_dir)
+    if not all(k in astro_meta for k in ("RA", "DEC", "FOCALLEN", "XPIXSZ")):
+        return None, f"missing astrometry headers (got {list(astro_meta.keys())})"
+
+    # Shift to non-negative and normalize cleanly to [0, 1] for Siril 32-bit float processing
+    min_val = float(np.min(linear_rgb))
+    offset = min(0.0, min_val)
+    shifted = linear_rgb - offset
+    scale = float(max(65535.0, float(np.max(shifted))))
+    unit_rgb = np.clip(shifted / scale, 0.0, 1.0).astype(np.float32)
+
+    cat_arg = "" if catalog in ("auto", "", None) else f" -catalog={catalog}"
+
+    with tempfile.TemporaryDirectory(prefix="siril_pcc_") as td:
+        in_fit = os.path.join(td, "in.fit")
+        out_fit = os.path.join(td, "out.fit")
+        write_fits_rgb(in_fit, unit_rgb, meta=astro_meta)
+
+        script = (
+            "requires 1.4.0\n"
+            f'cd "{td}"\n'
+            "load in.fit\n"
+            f"platesolve{cat_arg}\n"
+            f"pcc{cat_arg}\n"
+            "save out.fit\n"
+        )
+        proc = subprocess.run(
+            [siril_cli, "-s", "-"],
+            input=script,
+            text=True,
+            capture_output=True,
+            timeout=180,
+        )
+
+        if proc.returncode != 0 or not os.path.exists(out_fit):
+            # Extract concise error line from Siril log
+            err_lines = [
+                ln.strip()
+                for ln in (proc.stdout + "\n" + proc.stderr).splitlines()
+                if any(w in ln.lower() for w in ("error", "failed", "unavailable", "abort"))
+            ]
+            reason = err_lines[-1] if err_lines else f"siril-cli exited with code {proc.returncode}"
+            return None, reason
+
+        cube_out, _ = read_fits(out_fit)
+        pcc_unit = np.transpose(cube_out, (1, 2, 0)).astype(np.float32)
+        pcc_linear = pcc_unit * scale + offset
+        # Extract summary line if present
+        ok_lines = [
+            ln.strip()
+            for ln in proc.stdout.splitlines()
+            if "stars" in ln.lower() or "photometric" in ln.lower() or "k0" in ln.lower()
+        ]
+        msg = ok_lines[-1] if ok_lines else "Siril platesolve + PCC succeeded"
+        return pcc_linear, msg
 
 
 # =============================================================================
@@ -423,11 +530,13 @@ def enhance_target(
     output_root: str,
     bxt_runner: Optional[BXTv5Runner],
     args: argparse.Namespace,
+    input_dir: str = ".",
 ) -> Dict[str, object]:
     t0 = time.time()
     safe_name = target_name.replace(" ", "_")
     out_dir = os.path.join(output_root, target_name)
     linear_path = os.path.join(out_dir, f"{safe_name}_stacked_linear.fit")
+    pcc_fits_path = os.path.join(out_dir, f"{safe_name}_stacked_pcc.fit")
     bxt_fits_path = os.path.join(out_dir, f"{safe_name}_stacked_bxt.fit")
 
     if not os.path.exists(linear_path):
@@ -438,51 +547,89 @@ def enhance_target(
     print(f"Enhancing Target: {target_name}")
     print(f"{'=' * 65}")
 
+    use_pcc = not getattr(args, "skip_pcc", False)
+    force_pcc = getattr(args, "force_pcc", False)
     use_bxt = (not args.skip_bxt) and (bxt_runner is not None)
+    force_bxt = args.force_bxt or force_pcc
 
-    if use_bxt and (not args.force_bxt) and os.path.exists(bxt_fits_path):
+    # Step 1: Linear ABE + Siril PlateSolve & PCC (or fallback star color calibration)
+    pcc_used = False
+    if use_bxt and (not force_bxt) and os.path.exists(bxt_fits_path):
         print(f"  [BXT v5] Reusing cached BXT linear FITS: {bxt_fits_path}")
         cube, hdr = read_fits(bxt_fits_path)
         work_linear = np.transpose(cube, (1, 2, 0))
         already_cal = True
-    elif use_bxt:
-        print(f"  [1/3] Loading linear stack & pre-BXT ABE + Color Calibration...")
-        cube, hdr = read_fits(linear_path)
-        linear_rgb = np.transpose(cube, (1, 2, 0))
-        cal_linear = remove_background_gradient(linear_rgb, grid_n=16, poly_deg=2)
-        cal_linear = color_calibrate(cal_linear)
-
-        print(
-            f"  [2/3] Running BlurXTerminator v5 "
-            f"(stars={args.bxt_stars}, halos={args.bxt_halos}, nonstellar={args.bxt_nonstellar}, "
-            f"blend={args.bxt_blend}, downscale={args.bxt_downscale})..."
-        )
-        t_bxt = time.time()
-        bxt_raw = bxt_runner.run_linear(
-            cal_linear,
-            sharpen_stars=args.bxt_stars,
-            adjust_halos=args.bxt_halos,
-            psf_diameter=args.bxt_psf,
-            auto_psf=0.0 if args.bxt_psf > 0 else 1.0,
-            sharpen_nonstellar=args.bxt_nonstellar,
-            downscale=args.bxt_downscale,
-        )
-        # SNR + core-protected blend prevents sharpened background color noise & core artifacts
-        work_linear = blend_bxt_snr_safe(cal_linear, bxt_raw, strength=args.bxt_blend)
-        print(f"  [BXT v5] Done in {time.time() - t_bxt:.1f}s -> saving {bxt_fits_path}")
-        meta = {
-            "OBJECT": target_name,
-            "BXTVER": "5",
-            "BXTSTAR": args.bxt_stars,
-            "BXTNSTR": args.bxt_nonstellar,
-        }
-        write_fits_rgb(bxt_fits_path, work_linear, meta=meta)
-        already_cal = True
     else:
-        print(f"  [Skip BXT] Loading linear stack: {linear_path}")
-        cube, hdr = read_fits(linear_path)
-        work_linear = np.transpose(cube, (1, 2, 0))
-        already_cal = False
+        if use_pcc and (not force_pcc) and os.path.exists(pcc_fits_path):
+            print(f"  [1/3] Reusing cached Siril PCC linear FITS: {pcc_fits_path}")
+            cube, hdr = read_fits(pcc_fits_path)
+            cal_linear = np.transpose(cube, (1, 2, 0))
+            pcc_used = True
+        else:
+            print(f"  [1/3] Loading linear stack & running ABE...")
+            cube, hdr = read_fits(linear_path)
+            linear_rgb = np.transpose(cube, (1, 2, 0))
+            abe_linear = remove_background_gradient(linear_rgb, grid_n=16, poly_deg=2)
+
+            if use_pcc:
+                siril_cli = getattr(args, "siril_cli", DEFAULT_SIRIL_CLI)
+                pcc_cat = getattr(args, "pcc_catalog", "auto")
+                print(f"  [1b/3] Running Siril CLI Plate Solve + Photometric Color Calibration (catalog={pcc_cat})...")
+                pcc_rgb, pcc_msg = run_siril_pcc(
+                    abe_linear,
+                    hdr,
+                    target_name=target_name,
+                    input_dir=input_dir,
+                    siril_cli=siril_cli,
+                    catalog=pcc_cat,
+                )
+                if pcc_rgb is not None:
+                    print(f"  [Siril PCC] OK: {pcc_msg}")
+                    cal_linear = pcc_rgb
+                    pcc_used = True
+                    astro_meta = _extract_astrometry_headers(hdr, target_name, input_dir)
+                    astro_meta["PCC"] = pcc_cat
+                    write_fits_rgb(pcc_fits_path, cal_linear, meta=astro_meta)
+                else:
+                    print(f"  [Siril PCC] Skipped ({pcc_msg})")
+                    print("  [Siril PCC] Tip: Install Siril local Gaia catalog via Scripts -> Core -> Siril_Catalog_Installer.py")
+                    print("  [Siril PCC] Falling back to built-in star color calibration.")
+                    cal_linear = color_calibrate(abe_linear)
+            else:
+                cal_linear = color_calibrate(abe_linear)
+
+        # Step 2: BlurXTerminator v5
+        if use_bxt:
+            print(
+                f"  [2/3] Running BlurXTerminator v5 "
+                f"(stars={args.bxt_stars}, halos={args.bxt_halos}, nonstellar={args.bxt_nonstellar}, "
+                f"blend={args.bxt_blend}, downscale={args.bxt_downscale})..."
+            )
+            t_bxt = time.time()
+            bxt_raw = bxt_runner.run_linear(
+                cal_linear,
+                sharpen_stars=args.bxt_stars,
+                adjust_halos=args.bxt_halos,
+                psf_diameter=args.bxt_psf,
+                auto_psf=0.0 if args.bxt_psf > 0 else 1.0,
+                sharpen_nonstellar=args.bxt_nonstellar,
+                downscale=args.bxt_downscale,
+            )
+            # SNR + core-protected blend prevents sharpened background color noise & core artifacts
+            work_linear = blend_bxt_snr_safe(cal_linear, bxt_raw, strength=args.bxt_blend)
+            print(f"  [BXT v5] Done in {time.time() - t_bxt:.1f}s -> saving {bxt_fits_path}")
+            meta: Dict[str, object] = {
+                "OBJECT": target_name,
+                "BXTVER": "5",
+                "BXTSTAR": args.bxt_stars,
+                "BXTNSTR": args.bxt_nonstellar,
+                "SIRILPCC": pcc_used,
+            }
+            write_fits_rgb(bxt_fits_path, work_linear, meta=meta)
+            already_cal = True
+        else:
+            work_linear = cal_linear
+            already_cal = True
 
     print(
         f"  [3/3] Enhanced post-processing "
@@ -532,6 +679,10 @@ def discover_targets(output_root: str) -> List[str]:
 
 
 def add_enhance_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--siril-cli", default=DEFAULT_SIRIL_CLI, help=f"Path to siril-cli (default: {DEFAULT_SIRIL_CLI})")
+    parser.add_argument("--pcc-catalog", default="auto", choices=["auto", "localgaia", "nomad", "apass", "gaia"], help="Siril platesolve & PCC star catalog (default: auto = local Gaia first)")
+    parser.add_argument("--skip-pcc", action="store_true", help="Skip Siril platesolve + Photometric Color Calibration")
+    parser.add_argument("--force-pcc", action="store_true", help="Force re-running Siril PCC (and downstream BXT) even if cached")
     parser.add_argument("--bxt-dir", default=DEFAULT_BXT_DIR, help=f"BXT v5 directory (default: {DEFAULT_BXT_DIR})")
     parser.add_argument("--bxt-compute", choices=["cpu", "all", "cpu_gpu", "cpu_ne"], default="cpu", help="Core ML compute unit (default: cpu)")
     parser.add_argument("--bxt-stars", type=float, default=0.25, help="BXT v5 sharpenStars p0 (0..1, default: 0.25)")
@@ -555,6 +706,7 @@ def add_enhance_args(parser: argparse.ArgumentParser) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="BXT v5 + Enhanced Astrophotography Post-Processing")
+    parser.add_argument("--input-dir", default=".", help="Input directory with raw target folders (for astrometry headers)")
     parser.add_argument("--output-dir", default="output", help="Output directory containing stacked linear FITS")
     parser.add_argument("--target", nargs="*", help="Specific target name(s) to enhance")
     add_enhance_args(parser)
@@ -568,23 +720,20 @@ def main() -> None:
     bxt_runner = None
     if not args.skip_bxt:
         # Only load the 190MB Core ML model if at least one target needs BXT inference
-        need_model = args.force_bxt or any(
+        need_model = args.force_bxt or args.force_pcc or any(
             not os.path.exists(os.path.join(args.output_dir, t, f"{t.replace(' ', '_')}_stacked_bxt.fit"))
             for t in targets
         )
         if need_model:
             bxt_runner = BXTv5Runner(args.bxt_dir, compute=args.bxt_compute)
         else:
-            # Dummy non-None sentinel? No, create lightweight marker or just pass runner=True?
-            # Actually enhance_target checks bxt_runner is not None to know use_bxt=True;
-            # let's load only if needed by passing a lazy loader!
             class _CachedOnly:
                 pass
             bxt_runner = _CachedOnly()  # type: ignore
 
     print(f"Enhancing {len(targets)} target(s): {targets}")
     for t in targets:
-        enhance_target(t, args.output_dir, bxt_runner, args)
+        enhance_target(t, args.output_dir, bxt_runner, args, input_dir=args.input_dir)
 
 
 if __name__ == "__main__":

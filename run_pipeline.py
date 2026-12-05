@@ -136,7 +136,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     bxt_runner = None
     if not args.skip_bxt:
-        need_model = args.force_bxt or any(
+        need_model = args.force_bxt or args.force_pcc or any(
             not os.path.exists(os.path.join(args.output_dir, t, f"{t.replace(' ', '_')}_stacked_bxt.fit"))
             for t in targets
         )
@@ -149,7 +149,7 @@ def main() -> None:
 
     enh_results = []
     for target_name in targets:
-        res = astro_enhance.enhance_target(target_name, args.output_dir, bxt_runner, args)
+        res = astro_enhance.enhance_target(target_name, args.output_dir, bxt_runner, args, input_dir=args.input_dir)
         enh_results.append(res)
 
     print("\n" + "=" * 70)
