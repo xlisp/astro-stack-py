@@ -60,7 +60,7 @@ else
   fi
 
   echo ""
-  echo "[解压中] 正在解压 $BZ2_NAME（文件较大，请稍候）..."
+  echo "[解压中] 正在解压 ${BZ2_NAME}（文件较大，请稍候）..."
   bunzip2 -f "$BZ2_PATH"
   echo "[完成] 已解压到: $DAT_PATH"
 fi
