@@ -1,6 +1,10 @@
-# 深空天文摄影 FITS 自动筛片、叠加与后期处理流水线
+# 深空天文摄影 FITS 全流程处理流水线（筛片 + 叠加 + BXT v5 + 增强后期 + 签名）
 
-针对 **2026-11-28 ~ 2026-11-29 大风夜** 拍摄的深空 FITS 亮场数据编写的自动化处理脚本 [`astro_stack.py`](./astro_stack.py)，实现大风拉线/抖动帧自动剔除、亚像素星点对齐、低内存 Kappa-Sigma 叠加与一键深空后期出图。
+针对 **2026-11-28 ~ 2026-11-29 大风夜** 拍摄的深空 FITS 亮场数据编写的一体化自动化处理工程，包含三个模块化脚本：
+
+- [`run_pipeline.py`](./run_pipeline.py)：**总控一键流水线**，自动串联叠加、BXT v5 去卷积、自然饱和度增强与签名水印；具备智能缓存（自动复用已生成的线性堆栈与 BXT 结果），并在需要 Core ML 时自动切换至 `/opt/anaconda3/bin/python3`。
+- [`astro_stack.py`](./astro_stack.py)：**大风筛片、星点配准与低内存 Kappa-Sigma 叠加**。
+- [`astro_enhance.py`](./astro_enhance.py)：**BXT v5 去卷积（信噪比安全混合）+ 增强后期 + 作品签名**。
 
 ---
 
@@ -15,36 +19,37 @@
 
 ---
 
-## 处理流程（4 个阶段）
+## 完整处理流程
 
+### 第一阶段：大风筛片、对齐与叠加（`astro_stack.py`）
 1. **风振拉线检测与自动剔片**
-   - 对原始 Bayer 图像做 2×2 亮度合并，去除拜耳网格干扰并加速检测。
-   - 扣除平滑背景后提取非饱和星点，计算每颗星的强度加权二阶矩：
-     - **椭圆度（`med_elong`）**：长短轴比，识别方向性风吹拉线（默认阈值 `> 1.35` 剔除）。
-     - **半高全宽（`med_fwhm`）**：识别多方向高频风振导致的星点发胖（自适应阈值：高于该目标最锐利 15% 帧基线的 `1.38×` 时剔除）。
-     - **星点数量（`n_stars`）**：识别阵风剧烈抖动或薄云导致的星点锐减（低于 75 分位数的 `45%` 时剔除）。
-   - 自动选取综合评分最高的帧作为配准参考帧，并按 `1 / (FWHM² × elong²)` 为保留帧分配叠加权重。
-
-2. **解拜耳与亚像素星点配准**
-   - 针对 FITS `RGGB` 排布调用 OpenCV `COLOR_BAYER_BG2RGB` 完成真彩解马赛克。
-   - 提取各帧前 32 颗亮星构建平移/旋转/缩放不变的三角形星群描述符，利用 `cKDTree` + RANSAC 相似变换实现亚像素级精确对齐（支持大位移与场旋）。
-
+   - 对原始 Bayer 图像做 2×2 亮度合并，扣除平滑背景后计算星点二阶矩：
+     - **椭圆度（`med_elong`）**：抓方向性风吹拉线（默认 `> 1.35` 剔除）。
+     - **半高全宽（`med_fwhm`）**：抓高频风振导致的星点发胖（高于最锐利 15% 帧基线 `1.38×` 剔除）。
+     - **星点数量（`n_stars`）**：抓阵风剧烈抖动或薄云遮挡（低于 75 分位 `45%` 剔除）。
+   - 自动选取综合评分最高帧为参考帧，按 `1 / (FWHM² × elong²)` 分配质量权重。
+2. **解拜耳与亚像素配准**
+   - 针对 `RGGB` 拜耳排布使用 OpenCV `COLOR_BAYER_BG2RGB` 解马赛克。
+   - 基于亮星三角形星群几何哈希（`cKDTree`）+ RANSAC 相似变换实现亚像素精确配准。
 3. **背景归一化 + 低内存 Kappa-Sigma 叠加**
-   - 对齐后逐帧与参考帧做线性背景与尺度归一化，消除整夜天光变化。
-   - 使用磁盘 `memmap` + 分条带（192 行/条）向量化迭代 Kappa-Sigma 裁剪（`kappa = 2.5`）与质量加权平均，在 16 GB 内存环境下可稳定处理 200+ 帧而不爆内存，同时有效消除卫星轨、热噪和偶发风抖；最后自动裁切公共重叠区域。
+   - 逐帧对天光背景和信号尺度做线性归一化，通过磁盘 `memmap` + 192 行分条带向量化迭代 Kappa-Sigma 裁剪（`kappa = 2.5`）完成加权叠加，自动裁切公共重叠区，输出 32 位浮点线性 FITS（`*_stacked_linear.fit`）。
 
-4. **深空后期处理**
-   - **ABE 渐变消除**：16×16 网格低分位采样 + Sigma 剔除星云区 + 2 阶二维多项式背景拟合扣除。
-   - **色彩校准**：三通道背景中性化 + 基于非饱和星点群体的白平衡校准。
-   - **SCNR 去绿噪**：压制 OSC 彩色相机背景及暗部多余绿噪。
-   - **非线性拉伸**：保色 `Arcsinh` 拉伸（保留恒星与星云色彩）+ MTF 自动中灰拉伸。
-   - **降噪与增强**：Lab 空间色度双边降噪、暗部轻度亮度平滑、柔和 CLAHE 局部对比度以及掩膜保护的星云饱和度提升。
+### 第二阶段：BXT v5 去卷积 + 增强后期 + 签名（`astro_enhance.py`）
+1. **去卷积前线性预处理**
+   - 16×16 网格 2 阶多项式 **ABE 背景渐变消除** + **背景中性化与星点白平衡校准**。
+2. **BlurXTerminator v5 AI 去卷积**
+   - 直接调用 `/Users/xlisp/PyPro/bxt-hack/v5/BlurXTerminator.5.mlpackage`（Core ML，CPU 模式 + 可逆 STF 预拉伸）。
+   - 采用柔和自然的光学去卷积参数（默认 `sharpenStars=0.25`, `sharpenNonstellar=0.35`, `autoPSF=1`），并引入 **信噪比 + 核心保护混合（`blend_bxt_snr_safe`, 默认 `0.65`）**：
+     - 暗天光背景（`< 2σ`）保持原图平滑天光，防止把背景噪点锐化成假彩噪；
+     - 极亮星云核心（如 `M 42` 中心）平滑滚降保护，杜绝高亮色斑与振铃。
+   - 输出线性去卷积结果 `*_stacked_bxt.fit` 供缓存复调或导入 PixInsight/Siril。
+3. **自然增强后期与作品签名**
+   - SCNR 去绿噪 → 保色 `Arcsinh`（`beta=10`）+ MTF 自动拉伸（背景锚定 `0.090`）→ Lab 空间双尺度色度降噪与暗部中性化 → 轻度 CLAHE（12% 融合）→ **背景与高亮双保护的自然饱和度/色度提升**（`saturation=1.32`, `vibrance=0.18`）→ 柔和 S 曲线对比度（`0.12`）。
+   - **签名水印**：画面顶部居中偏上以适中字号标注星体名称，右下角小字标注 `葫芦天文 2026-11-28`（带柔和阴影，不影响线性 FITS 科学数据）。
 
 ---
 
-## 本次批量处理记录（2026-12-04 ~ 2026-12-05）
-
-总计处理 **827 帧**，自动保留 **457 帧**（55.3%），剔除 **370 帧**大风拉线/发胖/云遮帧；所有保留帧配准成功率 **100%**。
+## 批量处理记录（共 827 帧，保留 457 帧，剔除 370 帧）
 
 | 目标 | 单帧曝光 | 保留 / 总帧数 | 剔除帧数 | 累计有效曝光 | 参考帧 FWHM | 输出目录 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -58,55 +63,56 @@
 | **NGC 2024**（火焰星云） | 10 s | 31 / 100 | 69 | 310 s | 8.16 px | [`output/NGC 2024/`](./output/NGC%202024/) |
 | **NGC 404**（奎宿九之幽灵） | 10 s | 25 / 105 | 80 | 250 s | 7.22 px | [`output/NGC 404/`](./output/NGC%20404/) |
 
-> \* `M 42` 目录中 2 帧 10s 曝光均因严重风吹拉线（FWHM ~10–13 px）被自动剔除，保留的 51 帧均为 2s 曝光。
+> \* `M 42` 中 2 帧 10s 曝光均因严重风吹拉线被自动剔除，保留的 51 帧均为 2s 曝光。
 
-### 每个目标的输出文件
+### 每个目标的输出文件（`output/<目标名>/`）
 
-在 `output/<目标名>/` 下生成 4 个文件：
-
-- `<目标名>_stacked_linear.fit`：32 位浮点线性 RGB FITS（可直接导入 PixInsight / Siril 做深度精修）
-- `<目标名>_processed.png`：16 位无损后期成图
-- `<目标名>_preview.jpg`：高清预览图
-- `quality_report.csv`：逐帧质检明细（星点数、椭圆度、FWHM、天光背景、评分、是否保留、权重及剔除原因）
+- `*_stacked_linear.fit`：32 位浮点线性 RGB FITS（原始叠加结果）
+- `*_stacked_bxt.fit`：32 位浮点线性 RGB FITS（ABE + 白平衡 + BXT v5 柔和去卷积后）
+- `*_bxt_final.png`：16 位无损最终成品（含增强后期与签名）
+- `*_bxt_preview.jpg`：高清最终预览图（含增强后期与签名）
+- `*_processed.png` / `*_preview.jpg`：未跑 BXT 的基础版本（便于前后对比）
+- `quality_report.csv`：逐帧质检明细（星点数、椭圆度、FWHM、权重、剔除原因）
 
 ---
 
-## 环境依赖与使用方式
-
-### 依赖环境
-
-Python 3.9+，需安装：`numpy`、`scipy`、`opencv-python`、`Pillow`（无需 `astropy`）。
-
-### 常用命令
+## 常用命令
 
 ```bash
-# 1. 自动处理当前目录下所有包含 .fit/.fits 的目标文件夹
-python3 astro_stack.py
+# 1. 一键跑全流程（所有目标：自动复用已有叠加与 BXT 缓存，仅跑缺失步骤）
+python3 run_pipeline.py
 
 # 2. 只处理指定目标
-python3 astro_stack.py --target "M 42" "NGC 1333"
+python3 run_pipeline.py --target "M 42" "M 1"
 
-# 3. 收紧拉线筛选阈值（例如对 Alnitak 更严格剔除轻微拖尾）
-python3 astro_stack.py --target "Alnitak" --max-elong 1.22 --fwhm-factor 1.30
+# 3. 调整饱和度 / 拉伸 / 签名并秒级重新出图（自动复用 *_stacked_bxt.fit，几秒出图）
+python3 run_pipeline.py --target "M 42" --saturation 1.38 --vibrance 0.22 --asinh-beta 11
 
-# 4. 仅重跑后期参数（直接读取已叠加好的 *_stacked_linear.fit，几秒出图）
-python3 astro_stack.py --target "NGC 1333" --reprocess-only --asinh-beta 18 --saturation 1.35 --stretch-bg 0.11
+# 4. 自定义顶部标题或关闭签名
+python3 run_pipeline.py --target "M 42" --title "M 42 · Orion Nebula" --signature "葫芦天文 2026-11-28"
+python3 run_pipeline.py --target "M 42" --no-signature
+
+# 5. 强制重跑 BXT v5（修改去卷积参数时需加 --force-bxt）
+python3 run_pipeline.py --target "M 74" --force-bxt --bxt-stars 0.20 --bxt-nonstellar 0.30 --bxt-blend 0.60
+
+# 6. 收紧大风拉线阈值并强制重新叠加 + 全流程
+python3 run_pipeline.py --target "Alnitak" --force-stack --force-bxt --max-elong 1.22
 ```
 
-### 主要参数说明
+### 核心参数速查
 
 | 参数 | 默认值 | 说明 |
 | :--- | :---: | :--- |
-| `--input-dir` | `.` | 包含各目标子目录的根目录 |
-| `--output-dir` | `output` | 输出目录 |
-| `--target` | 全部 | 指定要处理的一个或多个目标文件夹名 |
-| `--max-elong` | `1.35` | 最大允许星点中位椭圆度（越小对拉线越严格） |
-| `--fwhm-factor` | `1.38` | 最大允许 FWHM 相对最锐利帧基线的倍数 |
-| `--min-star-ratio` | `0.45` | 最低星点数量比例（相对 75 分位数） |
-| `--kappa` | `2.5` | Kappa-Sigma 裁剪阈值 |
-| `--stretch-bg` | `0.10` | 拉伸后目标天光背景亮度（0~1） |
-| `--asinh-beta` | `12.0` | Arcsinh 保色拉伸强度（越大暗弱星云越明显） |
-| `--saturation` | `1.25` | 星云与恒星色彩饱和度倍率 |
-| `--denoise` | `0.5` | 降噪强度（`0` 关闭，`0~1`） |
-| `--workers` | `min(6, CPU核数)` | 并行工作线程数 |
-| `--reprocess-only` | `False` | 跳过叠加，直接对已保存的线性 FITS 重跑后期 |
+| `--max-elong` | `1.35` | 筛片最大星点椭圆度（越小对拉线越严格） |
+| `--fwhm-factor` | `1.38` | 筛片最大 FWHM 相对最锐利帧倍数 |
+| `--kappa` | `2.5` | Kappa-Sigma 叠加裁剪阈值 |
+| `--bxt-stars` | `0.25` | BXT v5 恒星锐化强度（`p0`，`0~1`） |
+| `--bxt-nonstellar` | `0.35` | BXT v5 星云/星系非恒星锐化（`p4`，`0~1`） |
+| `--bxt-blend` | `0.65` | 信噪比安全混合比例（`0~1`，暗背景自动保护） |
+| `--asinh-beta` | `10.0` | Arcsinh 保色拉伸强度 |
+| `--saturation` | `1.32` | 背景/高亮双保护的色彩饱和度倍率 |
+| `--vibrance` | `0.18` | 自然鲜艳度提升 |
+| `--contrast` | `0.12` | 柔和 S 曲线对比度 |
+| `--denoise` | `0.55` | Lab 色度与暗部降噪强度 |
+| `--signature` | `葫芦天文 2026-11-28` | 右下角签名文字 |
+| `--force-stack` / `--force-bxt` | `False` | 强制重新叠加 / 强制重跑 BXT v5 |
