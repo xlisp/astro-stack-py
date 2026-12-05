@@ -139,6 +139,41 @@ class BXTv5Runner:
         return out_linear.astype(np.float32)
 
 
+def blend_bxt_snr_safe(
+    orig_linear: np.ndarray,
+    bxt_linear: np.ndarray,
+    strength: float = 0.65,
+) -> np.ndarray:
+    """
+    Blend BXT output back with the original calibrated linear image using a smooth
+    SNR + highlight-protection mask:
+      - Dark sky background (< 2.5*sigma) keeps original smooth sky (no sharpened color noise).
+      - Real stars & nebulae receive smooth BXT deconvolution up to `strength`.
+      - Near-saturated bright cores (> 82% of peak) gently roll off to prevent core ringing/color artifacts.
+    """
+    strength = float(np.clip(strength, 0.0, 1.0))
+    if strength <= 1e-4:
+        return orig_linear
+    lum = 0.2126 * orig_linear[:, :, 0] + 0.7152 * orig_linear[:, :, 1] + 0.0722 * orig_linear[:, :, 2]
+    med = float(np.median(lum[::4, ::4]))
+    sig = max(1.0, float(1.4826 * np.median(np.abs(lum[::4, ::4] - med))))
+    hi_ref = max(med + 60.0 * sig, float(np.percentile(lum[::4, ::4], 99.98)))
+
+    # Smooth SNR mask: 0 in background (< 2*sig), 1 on real signal (> 7*sig)
+    snr = (lum - med) / sig
+    snr_mask = np.clip((snr - 2.0) / 5.0, 0.0, 1.0).astype(np.float32)
+    # Soften mask slightly so transitions around faint nebula edges are seamless
+    snr_mask = cv2.GaussianBlur(snr_mask, (0, 0), 2.5)
+
+    # Protect near-saturated bright cores (e.g. M 42 Trapezium) from BXT chromatic ringing
+    norm_l = (lum - med) / max(hi_ref - med, 1.0)
+    core_protect = np.clip((1.05 - norm_l) / 0.28, 0.15, 1.0).astype(np.float32)
+    core_protect = cv2.GaussianBlur(core_protect, (0, 0), 2.0)
+
+    w = (strength * snr_mask * core_protect)[:, :, None]
+    return (orig_linear * (1.0 - w) + bxt_linear * w).astype(np.float32)
+
+
 # =============================================================================
 # 2. Enhanced Deep-Sky Post-Processing (Rich Color, Vibrance & Contrast)
 # =============================================================================
@@ -146,31 +181,32 @@ class BXTv5Runner:
 def boost_vibrance_and_saturation(
     rgb: np.ndarray,
     bg_level: float,
-    vibrance: float = 0.40,
-    saturation: float = 1.50,
+    vibrance: float = 0.18,
+    saturation: float = 1.32,
 ) -> np.ndarray:
     """
-    Astrophotography-safe color enhancement:
-      - Computes a smooth sky-protection mask so dark background stays completely neutral.
-      - Applies vibrance (boosts muted nebula/galaxy hues more strongly than already-vivid pixels).
-      - Applies chroma saturation boost in perceptual luminance-preserving space.
+    Natural, astrophotography-safe color enhancement:
+      - Strict sky-protection mask so dark background stays completely neutral & noise-free.
+      - Highlight roll-off so bright cores (e.g. M 42) never posterize or shift hue.
+      - Gentle vibrance + perceptual chroma boost.
     """
     out = rgb.copy()
     lum = 0.2126 * out[:, :, 0] + 0.7152 * out[:, :, 1] + 0.0722 * out[:, :, 2]
 
-    # Smooth mask: 0 in sky background, ramps smoothly to 1 in faint nebulosity & stars
-    # Protect pure saturated white star cores (>0.92) from color ringing
-    fg_mask = np.clip((lum - bg_level * 1.02) / 0.10, 0.0, 1.0)
-    hi_protect = np.clip((0.98 - lum) / 0.12, 0.25, 1.0)
-    mask = fg_mask * hi_protect
+    # Strict sky protection: stays 0 until well above sky median + noise floor
+    bg_sig = float(1.4826 * np.median(np.abs(lum[::4, ::4] - bg_level)))
+    fg_start = bg_level + max(0.035, 3.0 * bg_sig)
+    fg_mask = np.clip((lum - fg_start) / 0.14, 0.0, 1.0)
+    # Protect bright highlights (>0.72) from neon color artifacts
+    hi_protect = np.clip((0.92 - lum) / 0.22, 0.10, 1.0)
+    mask = cv2.GaussianBlur((fg_mask * hi_protect).astype(np.float32), (0, 0), 2.0)
 
-    # 1. Vibrance in HSV space (lifts subtle H-alpha reds, OIII teals, reflection blues)
+    # 1. Gentle vibrance in HSV space
     if vibrance > 1e-3:
         hsv = cv2.cvtColor(np.clip(out, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2HSV)
         s = hsv[:, :, 1]
-        # Pixels with lower saturation get a stronger lift; already-saturated pixels are protected
         vib_boost = vibrance * (1.0 - s) * mask
-        hsv[:, :, 1] = np.clip(s + vib_boost * (0.65 + 0.35 * s), 0.0, 1.0)
+        hsv[:, :, 1] = np.clip(s + vib_boost * (0.55 + 0.45 * s), 0.0, 0.92)
         out = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
 
     # 2. Perceptual chroma saturation boost around luminance
@@ -203,15 +239,15 @@ def gentle_s_curve(rgb: np.ndarray, strength: float = 0.22, pivot: float = 0.22)
 def enhanced_post_process(
     linear_rgb: np.ndarray,
     already_calibrated: bool = True,
-    target_bg: float = 0.095,
-    asinh_beta: float = 16.0,
-    saturation: float = 1.50,
-    vibrance: float = 0.40,
-    contrast: float = 0.22,
-    denoise_strength: float = 0.45,
+    target_bg: float = 0.090,
+    asinh_beta: float = 10.0,
+    saturation: float = 1.32,
+    vibrance: float = 0.18,
+    contrast: float = 0.12,
+    denoise_strength: float = 0.55,
 ) -> np.ndarray:
     """
-    Enhanced deep-sky post-processing tailored for BXT-deconvolved linear data.
+    Natural, artifact-free deep-sky post-processing tailored for BXT-deconvolved linear data.
     """
     img = linear_rgb.copy()
     if not already_calibrated:
@@ -228,15 +264,15 @@ def enhanced_post_process(
     sig = max(1e-3, float(1.4826 * np.median(np.abs(lum[::4, ::4] - med))))
 
     black_pt = med - 2.6 * sig
-    white_pt = float(np.percentile(img[::4, ::4, :], 99.988))
-    white_pt = max(white_pt, med + 50.0 * sig)
+    white_pt = float(np.percentile(img[::4, ::4, :], 99.992))
+    white_pt = max(white_pt, med + 55.0 * sig)
 
     norm = np.clip((img - black_pt) / (white_pt - black_pt), 0.0, 1.0)
 
     # 2. Pre-stretch SCNR (removes residual green cast from RGGB)
     norm = scnr_green(norm, amount=0.55)
 
-    # 3. Color-preserving Arcsinh stretch (preserves vivid star & nebula color ratios)
+    # 3. Gentle color-preserving Arcsinh stretch
     stretched = asinh_color_stretch(norm, beta=asinh_beta)
 
     # 4. Auto-MTF stretch to anchor sky background cleanly at target_bg
@@ -247,30 +283,37 @@ def enhanced_post_process(
             m = float(np.clip((cur_bg * (target_bg - 1.0)) / denom, 0.01, 0.99))
             stretched = mtf_stretch(stretched, m)
 
-    # 5. Gentle chrominance denoising + shadow-only luminance smoothing
+    # 5. Thorough chrominance denoising + light shadow luminance smoothing (kills color noise!)
     if denoise_strength > 0:
         u8 = np.clip(stretched * 255.0, 0, 255).astype(np.uint8)
         lab = cv2.cvtColor(u8, cv2.COLOR_RGB2LAB).astype(np.float32)
-        lab[:, :, 1] = cv2.bilateralFilter(lab[:, :, 1], d=7, sigmaColor=14 * denoise_strength + 4, sigmaSpace=7)
-        lab[:, :, 2] = cv2.bilateralFilter(lab[:, :, 2], d=7, sigmaColor=14 * denoise_strength + 4, sigmaSpace=7)
+        # Two-scale chroma smoothing (bilateral + background-weighted median) eliminates color mottle
+        a_sm = cv2.bilateralFilter(lab[:, :, 1], d=9, sigmaColor=20 * denoise_strength + 6, sigmaSpace=9)
+        b_sm = cv2.bilateralFilter(lab[:, :, 2], d=9, sigmaColor=20 * denoise_strength + 6, sigmaSpace=9)
+        # In dark background (L < 45), gently pull chroma toward neutral 128 to completely suppress color noise
         l_ch = lab[:, :, 0]
-        l_smooth = cv2.bilateralFilter(l_ch, d=5, sigmaColor=7 * denoise_strength + 2, sigmaSpace=5)
-        shadow_w = np.clip(1.0 - (l_ch / 70.0), 0.0, 1.0) * (0.40 * denoise_strength)
+        bg_chroma_w = np.clip(1.0 - (l_ch / 48.0), 0.0, 1.0) * (0.55 * denoise_strength)
+        lab[:, :, 1] = a_sm * (1.0 - bg_chroma_w) + 128.0 * bg_chroma_w
+        lab[:, :, 2] = b_sm * (1.0 - bg_chroma_w) + 128.0 * bg_chroma_w
+
+        # Gentle shadow-only luminance denoising (preserves stars & fine nebula detail)
+        l_smooth = cv2.bilateralFilter(l_ch, d=5, sigmaColor=8 * denoise_strength + 2, sigmaSpace=5)
+        shadow_w = np.clip(1.0 - (l_ch / 65.0), 0.0, 1.0) * (0.42 * denoise_strength)
         lab[:, :, 0] = l_ch * (1.0 - shadow_w) + l_smooth * shadow_w
         denoised_u8 = cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
-        stretched = stretched * 0.25 + (denoised_u8.astype(np.float32) / 255.0) * 0.75
+        stretched = stretched * 0.15 + (denoised_u8.astype(np.float32) / 255.0) * 0.85
 
-    # 6. Subtle local contrast (CLAHE on luminance, 22% blend)
+    # 6. Very subtle local contrast (CLAHE on luminance, 12% blend so it stays natural)
     orig_l = 0.2126 * stretched[:, :, 0] + 0.7152 * stretched[:, :, 1] + 0.0722 * stretched[:, :, 2]
     u16_l = np.clip(orig_l * 65535.0, 0, 65535).astype(np.uint16)
-    clahe = cv2.createCLAHE(clipLimit=1.6, tileGridSize=(8, 8))
+    clahe = cv2.createCLAHE(clipLimit=1.25, tileGridSize=(8, 8))
     cl_l = clahe.apply(u16_l).astype(np.float32) / 65535.0
-    target_l = orig_l * 0.78 + cl_l * 0.22
+    target_l = orig_l * 0.88 + cl_l * 0.12
     l_ratio = np.divide(target_l, np.maximum(orig_l, 1e-4), out=np.ones_like(orig_l), where=orig_l > 1e-4)
-    l_ratio = np.clip(l_ratio, 0.72, 1.38)
+    l_ratio = np.clip(l_ratio, 0.80, 1.25)
     stretched = np.clip(stretched * l_ratio[:, :, None], 0.0, 1.0)
 
-    # 7. Background-protected Vibrance & Saturation boost
+    # 7. Background-protected & highlight-protected Vibrance & Saturation boost
     bg_now = float(np.median(stretched[::4, ::4, :]))
     stretched = boost_vibrance_and_saturation(
         stretched,
@@ -279,7 +322,7 @@ def enhanced_post_process(
         saturation=saturation,
     )
 
-    # 8. Gentle S-curve contrast + final light SCNR + dark sky anchor
+    # 8. Subtle S-curve contrast + final light SCNR + dark sky anchor
     stretched = gentle_s_curve(stretched, strength=contrast, pivot=0.20)
     stretched = scnr_green(stretched, amount=0.35)
 
@@ -412,10 +455,10 @@ def enhance_target(
         print(
             f"  [2/3] Running BlurXTerminator v5 "
             f"(stars={args.bxt_stars}, halos={args.bxt_halos}, nonstellar={args.bxt_nonstellar}, "
-            f"downscale={args.bxt_downscale})..."
+            f"blend={args.bxt_blend}, downscale={args.bxt_downscale})..."
         )
         t_bxt = time.time()
-        work_linear = bxt_runner.run_linear(
+        bxt_raw = bxt_runner.run_linear(
             cal_linear,
             sharpen_stars=args.bxt_stars,
             adjust_halos=args.bxt_halos,
@@ -424,6 +467,8 @@ def enhance_target(
             sharpen_nonstellar=args.bxt_nonstellar,
             downscale=args.bxt_downscale,
         )
+        # SNR + core-protected blend prevents sharpened background color noise & core artifacts
+        work_linear = blend_bxt_snr_safe(cal_linear, bxt_raw, strength=args.bxt_blend)
         print(f"  [BXT v5] Done in {time.time() - t_bxt:.1f}s -> saving {bxt_fits_path}")
         meta = {
             "OBJECT": target_name,
@@ -489,19 +534,20 @@ def discover_targets(output_root: str) -> List[str]:
 def add_enhance_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--bxt-dir", default=DEFAULT_BXT_DIR, help=f"BXT v5 directory (default: {DEFAULT_BXT_DIR})")
     parser.add_argument("--bxt-compute", choices=["cpu", "all", "cpu_gpu", "cpu_ne"], default="cpu", help="Core ML compute unit (default: cpu)")
-    parser.add_argument("--bxt-stars", type=float, default=0.5, help="BXT v5 sharpenStars p0 (0..1, default: 0.5)")
+    parser.add_argument("--bxt-stars", type=float, default=0.25, help="BXT v5 sharpenStars p0 (0..1, default: 0.25)")
     parser.add_argument("--bxt-halos", type=float, default=0.0, help="BXT v5 adjustStarHalos p1 (0..1, default: 0.0)")
     parser.add_argument("--bxt-psf", type=float, default=0.0, help="Manual PSF diameter in px (0 = autoPSF)")
-    parser.add_argument("--bxt-nonstellar", type=float, default=0.9, help="BXT v5 sharpenNonstellar p4 (0..1, default: 0.9)")
+    parser.add_argument("--bxt-nonstellar", type=float, default=0.35, help="BXT v5 sharpenNonstellar p4 (0..1, default: 0.35)")
+    parser.add_argument("--bxt-blend", type=float, default=0.65, help="SNR-masked BXT blend strength (0..1, default: 0.65)")
     parser.add_argument("--bxt-downscale", type=float, default=1.0, help="BXT downscale factor (default: 1.0)")
     parser.add_argument("--skip-bxt", action="store_true", help="Skip BXT v5 deconvolution")
     parser.add_argument("--force-bxt", action="store_true", help="Force re-running BXT v5 even if *_stacked_bxt.fit exists")
-    parser.add_argument("--stretch-bg", type=float, default=0.095, help="Target stretched background level (default: 0.095)")
-    parser.add_argument("--asinh-beta", type=float, default=16.0, help="Arcsinh color-preserving stretch factor (default: 16.0)")
-    parser.add_argument("--saturation", type=float, default=1.50, help="Chroma saturation multiplier (default: 1.50)")
-    parser.add_argument("--vibrance", type=float, default=0.40, help="Vibrance lift for muted nebula/star hues (default: 0.40)")
-    parser.add_argument("--contrast", type=float, default=0.22, help="Gentle S-curve contrast strength (default: 0.22)")
-    parser.add_argument("--denoise", type=float, default=0.45, help="Denoise strength 0..1 (default: 0.45)")
+    parser.add_argument("--stretch-bg", type=float, default=0.090, help="Target stretched background level (default: 0.090)")
+    parser.add_argument("--asinh-beta", type=float, default=10.0, help="Arcsinh color-preserving stretch factor (default: 10.0)")
+    parser.add_argument("--saturation", type=float, default=1.32, help="Chroma saturation multiplier (default: 1.32)")
+    parser.add_argument("--vibrance", type=float, default=0.18, help="Vibrance lift for muted nebula/star hues (default: 0.18)")
+    parser.add_argument("--contrast", type=float, default=0.12, help="Gentle S-curve contrast strength (default: 0.12)")
+    parser.add_argument("--denoise", type=float, default=0.55, help="Denoise strength 0..1 (default: 0.55)")
     parser.add_argument("--title", default=None, help="Override top-center title text (default: target name)")
     parser.add_argument("--signature", default="葫芦天文 2026-11-28", help="Bottom-right signature text")
     parser.add_argument("--no-signature", action="store_true", help="Disable title & signature overlay")
