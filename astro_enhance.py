@@ -29,7 +29,7 @@ from typing import Dict, List, Optional
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 # Import pure-numpy FITS I/O & calibration helpers from astro_stack
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -291,6 +291,86 @@ def enhanced_post_process(
     return stretched
 
 
+def _load_font(size: int, prefer_cjk: bool = True) -> ImageFont.FreeTypeFont:
+    """Load a clean macOS font supporting Chinese + Latin characters."""
+    candidates = (
+        [
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+        ]
+        if prefer_cjk
+        else [
+            "/System/Library/Fonts/Avenir Next.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+        ]
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def apply_signature(
+    rgb_01: np.ndarray,
+    title: str,
+    signature: str = "葫芦天文 2026-11-28",
+) -> np.ndarray:
+    """
+    Overlay a subtle gallery-style title (top-center, modest size) and
+    bottom-right small signature onto a float32 [0, 1] RGB image.
+    """
+    h, w, _ = rgb_01.shape
+    min_dim = min(h, w)
+
+    # Render overlay on an RGBA canvas for crisp anti-aliasing & soft drop shadow
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw_fg = ImageDraw.Draw(overlay)
+    draw_sh = ImageDraw.Draw(shadow)
+
+    # 1. Top-center target name (modest size: ~2.0% of image height, upper margin ~3.0%)
+    if title:
+        title_size = max(18, int(round(min_dim * 0.020)))
+        has_cjk = any(ord(ch) > 127 for ch in title)
+        font_title = _load_font(title_size, prefer_cjk=has_cjk)
+        bbox = draw_fg.textbbox((0, 0), title, font=font_title)
+        tw = bbox[2] - bbox[0]
+        tx = (w - tw) * 0.5 - bbox[0]
+        ty = h * 0.030 - bbox[1]
+        draw_sh.text((tx + 2, ty + 2), title, font=font_title, fill=(0, 0, 0, 170))
+        draw_fg.text((tx, ty), title, font=font_title, fill=(242, 244, 248, 215))
+
+    # 2. Bottom-right small signature (~1.35% of image height)
+    if signature:
+        sig_size = max(14, int(round(min_dim * 0.0135)))
+        font_sig = _load_font(sig_size, prefer_cjk=True)
+        bbox = draw_fg.textbbox((0, 0), signature, font=font_sig)
+        sw = bbox[2] - bbox[0]
+        sh_h = bbox[3] - bbox[1]
+        margin_x = w * 0.028
+        margin_y = h * 0.024
+        sx = w - margin_x - sw - bbox[0]
+        sy = h - margin_y - sh_h - bbox[1]
+        draw_sh.text((sx + 2, sy + 2), signature, font=font_sig, fill=(0, 0, 0, 175))
+        draw_fg.text((sx, sy), signature, font=font_sig, fill=(235, 238, 245, 195))
+
+    # Soften shadow and composite onto float32 RGB (preserving 16-bit precision elsewhere)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(1.5, min_dim * 0.0012)))
+    combined = Image.alpha_composite(shadow, overlay)
+    ov_arr = np.asarray(combined, dtype=np.float32) / 255.0
+    alpha = ov_arr[:, :, 3:4]
+    fg_rgb = ov_arr[:, :, :3]
+    out = rgb_01 * (1.0 - alpha) + fg_rgb * alpha
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
 # =============================================================================
 # 3. Target Driver
 # =============================================================================
@@ -374,6 +454,11 @@ def enhance_target(
         denoise_strength=args.denoise,
     )
 
+    if not getattr(args, "no_signature", False):
+        title_text = getattr(args, "title", None) or target_name
+        sig_text = getattr(args, "signature", "葫芦天文 2026-11-28")
+        processed = apply_signature(processed, title=title_text, signature=sig_text)
+
     suffix = "bxt" if use_bxt else "enhanced"
     png_path = os.path.join(out_dir, f"{safe_name}_{suffix}_final.png")
     jpg_path = os.path.join(out_dir, f"{safe_name}_{suffix}_preview.jpg")
@@ -417,6 +502,9 @@ def add_enhance_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vibrance", type=float, default=0.40, help="Vibrance lift for muted nebula/star hues (default: 0.40)")
     parser.add_argument("--contrast", type=float, default=0.22, help="Gentle S-curve contrast strength (default: 0.22)")
     parser.add_argument("--denoise", type=float, default=0.45, help="Denoise strength 0..1 (default: 0.45)")
+    parser.add_argument("--title", default=None, help="Override top-center title text (default: target name)")
+    parser.add_argument("--signature", default="葫芦天文 2026-11-28", help="Bottom-right signature text")
+    parser.add_argument("--no-signature", action="store_true", help="Disable title & signature overlay")
 
 
 def main() -> None:
